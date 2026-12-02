@@ -737,4 +737,6 @@ pub fn hash_view(view: &cc_common::op_store::View) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
+mod proptests;
+#[cfg(test)]
 mod tests;
