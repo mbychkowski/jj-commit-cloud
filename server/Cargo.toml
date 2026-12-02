@@ -63,4 +63,5 @@ google-cloud-gax = "1.15.0"
 assert_cmd = "2.0"
 aws-lc-rs = "1"
 predicates = "3.1"
+proptest = "1"
 testutils = { path = "../testutils" }
