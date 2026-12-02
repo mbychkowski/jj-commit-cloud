@@ -747,3 +747,247 @@ fn test_try_blob_view_and_operation_hashes_return_deterministic_digests() {
     assert_eq!(op_id.len(), cc_common::OPERATION_ID_LENGTH);
     assert_eq!(op_id, hash_operation(&op).unwrap());
 }
+
+struct BareGitOracle(tempfile::TempDir);
+
+impl BareGitOracle {
+    fn cmd(repo_dir: Option<&std::path::Path>) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        for var in concat!(
+            "JJ_CC_AUTH_TOKEN GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE ",
+            "GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE ",
+            "GIT_SHALLOW_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS ",
+            "GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_SYSTEM",
+        )
+        .split_whitespace()
+        {
+            cmd.env_remove(var);
+        }
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null);
+        if let Some(dir) = repo_dir {
+            cmd.arg("--git-dir").arg(dir);
+        }
+        cmd
+    }
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = Self::cmd(None)
+            .args(["init", "--bare", "--quiet", "--object-format=sha1"])
+            .arg(dir.path())
+            .output()
+            .expect("git init");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        Self(dir)
+    }
+
+    fn git(&self) -> std::process::Command {
+        Self::cmd(Some(self.0.path()))
+    }
+
+    fn run_with_stdin(&self, cmd: &mut std::process::Command, stdin_bytes: &[u8]) -> Vec<u8> {
+        use std::{io::Write as _, process::Stdio};
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git");
+        let _ = child.stdin.take().expect("stdin").write_all(stdin_bytes);
+        let out = child.wait_with_output().expect("wait git");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        let oid = hex::decode(String::from_utf8_lossy(&out.stdout).trim()).expect("40-hex");
+        assert_eq!(oid.len(), 20);
+        oid
+    }
+
+    fn hash_object(&self, kind: &str, payload: &[u8]) -> Vec<u8> {
+        let mut cmd = self.git();
+        self.run_with_stdin(cmd.args(["hash-object", "-t", kind, "--stdin"]), payload)
+    }
+
+    fn mktree(&self, entries: &[TreeEntry]) -> Vec<u8> {
+        let mut input = Vec::new();
+        for e in entries {
+            let (mode, kind, id) = match e.value.as_ref().and_then(|v| v.value.as_ref()).unwrap() {
+                Value::File(f) if f.executable => ("100755", "blob", &f.id),
+                Value::File(f) => ("100644", "blob", &f.id),
+                Value::SymlinkId(id) => ("120000", "blob", id),
+                Value::TreeId(id) => ("040000", "tree", id),
+                Value::GitSubmoduleId(id) => ("160000", "commit", id),
+                Value::ConflictId(_) => unreachable!("git mktree has no conflict entry"),
+            };
+            let line = format!("{mode} {kind} {}\t{}\0", hex::encode(id), e.name);
+            input.extend_from_slice(line.as_bytes());
+        }
+        self.run_with_stdin(self.git().args(["mktree", "--missing", "-z"]), &input)
+    }
+
+    fn commit_tree(
+        &self,
+        tree: &[u8],
+        parents: &[&[u8]],
+        author: (&str, &str, &str),
+        committer: (&str, &str, &str),
+        msg: &str,
+    ) -> Vec<u8> {
+        let mut cmd = self.git();
+        cmd.arg("commit-tree").arg(hex::encode(tree));
+        for p in parents {
+            cmd.arg("-p").arg(hex::encode(p));
+        }
+        for (role, (name, email, date)) in [("AUTHOR", author), ("COMMITTER", committer)] {
+            cmd.env(format!("GIT_{role}_NAME"), name)
+                .env(format!("GIT_{role}_EMAIL"), email)
+                .env(format!("GIT_{role}_DATE"), date);
+        }
+        self.run_with_stdin(&mut cmd, msg.as_bytes())
+    }
+}
+
+#[test]
+fn test_git_blob_and_tree_hashes_match_bare_git_oracle() {
+    use rand::{SeedableRng as _, rngs::StdRng, seq::SliceRandom as _};
+    let oracle = BareGitOracle::new();
+    let blobs: &[&[u8]] = &[
+        b"",
+        b"hello commit cloud\n",
+        b"../relative/target",
+        b"\x00\x01\xfe\xffabc",
+    ];
+    for &payload in blobs {
+        let expected = oracle.hash_object("blob", payload);
+        assert_eq!(try_compute_git_blob_hash(payload).unwrap(), expected);
+        assert!(verify_git_blob_hash(&expected, payload));
+        let mut flipped = expected.clone();
+        flipped[0] ^= 1;
+        assert!(!verify_git_blob_hash(&flipped, payload));
+        assert!(!verify_git_blob_hash(&expected, b"mismatched payload"));
+    }
+    for bad in [&[][..], &[0u8; 19], &[0u8; 21], &[0u8; 32]] {
+        assert!(!verify_git_blob_hash(bad, b""));
+    }
+
+    let mk_file = |name, b, executable, copy_id| {
+        let f = File {
+            id: vec![b; 20],
+            executable,
+            copy_id,
+            size_bytes: None,
+        };
+        entry(name, Some(Value::File(f)))
+    };
+    assert!(compute_git_tree_hash(&[mk_file("copied.txt", 0x33, false, vec![1])]).is_err());
+    let empty_tree = cc_common::EMPTY_TREE_ID_BYTES.to_vec();
+    assert_eq!(oracle.mktree(&[]), empty_tree);
+    assert_eq!(compute_git_tree_hash(&[]).unwrap(), oracle.mktree(&[]));
+
+    let names = "a-b|a.rs|a_b|with space.txt|日本語.txt|new\nline|tab\tname|\"quoted\"|.git";
+    let mut entries: Vec<_> = names.split('|').map(file).collect();
+    entries.extend([
+        entry("a", Some(Value::TreeId(empty_tree))),
+        mk_file("a0", 0x41, true, vec![]),
+        entry("link", Some(Value::SymlinkId(vec![0x42; 20]))),
+        entry("submod", Some(Value::GitSubmoduleId(vec![0x43; 20]))),
+    ]);
+    let expected_tree = oracle.mktree(&entries);
+    for seed in 0..8u64 {
+        let mut shuffled = entries.clone();
+        shuffled.shuffle(&mut StdRng::seed_from_u64(seed));
+        assert_eq!(compute_git_tree_hash(&shuffled).unwrap(), expected_tree);
+    }
+}
+
+#[test]
+fn test_git_commit_oracle_golden_bytes_and_validation_boundaries() {
+    let oracle = BareGitOracle::new();
+    let empty_tree = cc_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let git_commit = |parents, desc: &str, a_tz, c_tz| {
+        let mut c = test_commit();
+        let ts = 1_700_000_000_000;
+        (c.change_id, c.conflict_labels) = (vec![], vec![]);
+        (c.parent_commit_ids, c.root_tree_id, c.description) =
+            (parents, vec![empty_tree.clone()], desc.into());
+        c.author = Some(signature("Author", "author@example.com", ts, a_tz));
+        c.committer = Some(signature("Committer", "committer@example.com", ts, c_tz));
+        c
+    };
+    let root_id = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = git_commit(vec![root_id], "", -5999, 5999);
+    let a_min = ("Author", "author@example.com", "@1700000000 -9959");
+    let c_max = ("Committer", "committer@example.com", "@1700000000 +9959");
+    let root_oid = oracle.commit_tree(&empty_tree, &[], a_min, c_max, "");
+    assert_eq!(compute_git_commit_hash(&root).unwrap(), root_oid);
+
+    let a_utc = ("Author", "author@example.com", "@1700000000 +0000");
+    let c_utc = ("Committer", "committer@example.com", "@1700000000 +0000");
+    let p1 = oracle.commit_tree(&empty_tree, &[], a_utc, c_utc, "p1\n");
+    let p2 = oracle.commit_tree(&empty_tree, &[], a_utc, c_utc, "p2\n");
+    assert_ne!(p1, p2);
+    let msg = "merge\n\nparent 1111111111111111111111111111111111111111\n";
+    let merge = git_commit(vec![p1.clone(), p2.clone()], msg, 0, 0);
+    let merge_oid = oracle.commit_tree(&empty_tree, &[&p1, &p2], a_utc, c_utc, msg);
+    assert_eq!(compute_git_commit_hash(&merge).unwrap(), merge_oid);
+    let swapped = git_commit(vec![p2, p1], msg, 0, 0);
+    assert_ne!(compute_git_commit_hash(&swapped).unwrap(), merge_oid);
+
+    let mut golden = test_commit();
+    golden.parent_commit_ids = vec![PARENT.to_vec()];
+    golden.root_tree_id = vec![TREE.to_vec(), vec![0x12; 20], vec![0x13; 20]];
+    golden.conflict_labels = vec!["left".into(), "base".into(), "right".into()];
+    let sig = b"-----BEGIN PGP SIGNATURE-----\n\nwsBcBAABCAAQ\n-----END PGP SIGNATURE-----\n";
+    golden.secure_sig = Some(SecureSig {
+        data: vec![],
+        sig: sig.to_vec(),
+    });
+    let golden_raw = serialize_canonical_git_commit(&golden, true).unwrap();
+    let expected_golden = concat!(
+        "tree 1111111111111111111111111111111111111111\n",
+        "parent 2222222222222222222222222222222222222222\n",
+        "author Author <author@example.com> 1700000000 +0100\n",
+        "committer Committer <committer@example.com> 1700000000 +0000\n",
+        "jj:conflict-labels left\n base\n right\n",
+        "jj:trees 1111111111111111111111111111111111111111 1212121212121212121212121212121212121212 1313131313131313131313131313131313131313\n",
+        "change-id zyzyzyzyzyzyzyzyzyzyzyzyzyzyzyzy\n",
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n wsBcBAABCAAQ\n -----END PGP SIGNATURE-----\n",
+        "\n",
+        "test commit\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&golden_raw), expected_golden);
+
+    let mut none_sigs = test_commit();
+    (none_sigs.author, none_sigs.committer) = (None, None);
+    let none_sigs_raw = serialize_canonical_git_commit(&none_sigs, true).unwrap();
+    // Strict Git fsck acceptance check (not an independent serialization oracle).
+    for (commit, raw) in [(&golden, &golden_raw), (&none_sigs, &none_sigs_raw)] {
+        let expected = compute_git_commit_hash(commit).unwrap();
+        assert_eq!(oracle.hash_object("commit", raw), expected);
+    }
+
+    for (ms, ts) in [(-1, "-1 +0000"), (-1_000, "-1 +0000"), (-1_001, "-2 +0000")] {
+        let mut c = test_commit();
+        c.author = Some(signature("A", "a@example.com", ms, 0));
+        let text = String::from_utf8(serialize_canonical_git_commit(&c, false).unwrap()).unwrap();
+        let needle = format!("\nauthor A <a@example.com> {ts}\n");
+        assert!(text.contains(&needle), "{text}");
+    }
+
+    let invalid: &[fn(&mut Commit)] = &[
+        |c| c.parent_commit_ids = vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec(), PARENT.to_vec()],
+        |c| c.parent_commit_ids = vec![PARENT.to_vec(), cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        |c| c.commit_id = vec![0xaa; 19],
+        |c| c.commit_id = vec![0xaa; 21],
+        |c| c.commit_id = vec![0xaa; 32],
+        |c| c.author = Some(signature("Author", "a@example.com", 0, -6000)),
+        |c| c.author = Some(signature("Author", "a@example.com", 0, i32::MIN)),
+    ];
+    for mutate in invalid {
+        let mut c = test_commit();
+        mutate(&mut c);
+        assert!(verify_or_compute_git_commit_hash(&mut c).is_err(), "{c:?}");
+    }
+}
